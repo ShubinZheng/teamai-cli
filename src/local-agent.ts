@@ -6,6 +6,7 @@ import { createHash } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
 import { promisify } from 'node:util';
 import fse from 'fs-extra';
+import { unzipSync } from 'fflate';
 import { copyRegularFile, copyRegularTree, openRegularFile, openRegularFileNoLink, readRegularFile, readRegularFileSync } from '@teamai/shared/regular-file';
 import { z } from 'zod';
 import { log } from '@teamai/shared/log';
@@ -41,7 +42,7 @@ import { EXCLUDED_RULE_NAMES } from './builtin-rules.js';
 import { getsRulesFromExtension, getsRulesFromSessionHook, ruleStemFromFilename } from './resources/rule-format.js';
 import { inlineRulesLocationOf, unreadableConfigOf } from './resources/rules.js';
 import { resolveCliEntry, resolveTeamaiEntryScript } from './builtin-hooks.js';
-import { assertSafeResourceName } from './utils/path-safety.js';
+import { assertSafeResourceName, assertWithinRoot } from './utils/path-safety.js';
 import { grokModelOf, isGrokModelKey, readGrokConfig, setGrokDefault, spliceGrokModel, type GrokConfig, type GrokModel } from './grok-models.js';
 import {
   supportsTransport,
@@ -2672,8 +2673,8 @@ interface ReportedRule extends ReportedResource {
  * slugs recorded there were installed via HTTP distribution (`enterprise`);
  * everything else present only on disk is treated as `local`.
  */
-function resolveSource(slug: string, manifestSlugs: Set<string>): string {
-  return manifestSlugs.has(slug) ? 'enterprise' : 'local';
+function resolveSource(slug: string, manifestSkills: Map<string, string>): string {
+  return manifestSkills.has(slug) ? 'enterprise' : 'local';
 }
 
 /**
@@ -2683,7 +2684,7 @@ function resolveSource(slug: string, manifestSlugs: Set<string>): string {
  */
 async function scanSkillsFromDisk(
   skillsDir: string,
-  manifestSlugs: Set<string>,
+  manifestSkills: Map<string, string>,
   workspaceOnly = false,
 ): Promise<ReportedResource[]> {
   if (!(await pathExists(skillsDir))) return [];
@@ -2703,13 +2704,16 @@ async function scanSkillsFromDisk(
     if (!exists) continue;
     const fm = await readFrontmatter(skillMd);
     const displayName = fm.name || dir;
-    const slug = workspaceOnly ? dir : displayName;
+    // A skill the manifest records is reported under its server slug even when
+    // the directory is named after the SKILL.md `name:`; the workspace-only scan
+    // already keys by directory. Anything else keeps the name the tool sees.
+    const slug = workspaceOnly ? dir : manifestSkills.get(dir) ?? displayName;
     const version = fm.version != null ? String(fm.version) : undefined;
     results.push({
       slug,
       version,
       display_name: displayName,
-      source: resolveSource(slug, manifestSlugs),
+      source: resolveSource(slug, manifestSkills),
     });
   }
 
@@ -2755,18 +2759,22 @@ async function scanRulesFromDisk(rulesDir: string): Promise<ReportedRule[]> {
  * scanSkillsFromDisk uses the SKILL.md name as the reported slug, so the
  * on-disk dir_name also has to resolve as 'enterprise' when it differs.
  */
-function collectManifestSkillSlugs(manifest: LocalAgentManifest): Set<string> {
-  const skills = new Set<string>();
+function collectManifestSkillSlugs(manifest: LocalAgentManifest): Map<string, string> {
+  // On-disk directory name -> manifest (server) slug. A skill directory is named
+  // after the SKILL.md `name:` when it differs from the slug, and the server
+  // knows the skill by its slug: reporting the directory name instead creates a
+  // second, different slug on the server for the same install.
+  const byDir = new Map<string, string>();
 
   for (const scope of Object.values(manifest.scopes)) {
     for (const [slug, entry] of Object.entries(scope.skills ?? {})) {
-      skills.add(slug);
+      byDir.set(slug, slug);
 
-      if (entry.dir_name) skills.add(entry.dir_name);
+      if (entry.dir_name) byDir.set(entry.dir_name, slug);
     }
   }
 
-  return skills;
+  return byDir;
 }
 
 /** The manifest scopes whose entries own a report scope; `instance` is the pre-2 user key. */
@@ -4163,10 +4171,30 @@ async function resolveMarkdownFromDownload(downloadedPath: string, slug: string)
   return downloadedPath;
 }
 
+/**
+ * Extract a downloaded package in process. The system `unzip` cannot be used:
+ * on macOS it fails on UTF-8 entry names and then prompts "Continue? (y/n)" on
+ * stdin, which a hook never answers, so the sync hangs until the hook timeout
+ * and every later command in the batch is never run or acked.
+ */
 async function extractZip(zipPath: string): Promise<string> {
   const extractDir = path.join(path.dirname(zipPath), 'extracted');
   await ensureDir(extractDir);
-  await execFileAsync('unzip', ['-q', zipPath, '-d', extractDir]);
+  let entries: Record<string, Uint8Array>;
+
+  try {
+    entries = unzipSync(new Uint8Array(await fs.promises.readFile(zipPath)));
+  } catch (e) {
+    throw new Error(`Failed to unzip package: ${messageOf(e)}`, { cause: e });
+  }
+
+  for (const [name, bytes] of Object.entries(entries)) {
+    if (name.endsWith('/')) continue;
+    const outPath = path.resolve(extractDir, name);
+    assertWithinRoot(extractDir, outPath, `path traversal detected in package: ${name}`);
+    await ensureDir(path.dirname(outPath));
+    await fs.promises.writeFile(outPath, bytes);
+  }
 
   return extractDir;
 }

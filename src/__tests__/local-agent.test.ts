@@ -870,6 +870,37 @@ describe('local-agent: buildReportPayload disk scan', () => {
     expect(payload.user_level.rules.map((r) => r.slug)).toEqual(['my-rule']);
   });
 
+  it('reports a distributed skill under its server slug when the directory is named after SKILL.md', async () => {
+    await setupConfig();
+    // The installer names the directory after the SKILL.md `name:` and records
+    // dir_name; the server knows the skill by its slug.
+    const manifestDir = path.join(tmpDir, '.teamai', 'local-agent');
+    await fse.writeJson(path.join(manifestDir, 'manifest.json'), {
+      scopes: {
+        user: {
+          skills: {
+            'server-slug': { slug: 'server-slug', dir_name: 'display-name', installed_at: 'x' },
+          },
+          rules: {},
+          claudemd: {},
+        },
+      },
+    });
+    await writeSkill(tmpDir, 'codebuddy', 'display-name', 'display-name');
+
+    const { buildReportPayload, loadLocalAgentConfig } = await import('../local-agent.js');
+    const config = await loadLocalAgentConfig();
+    const payload = await buildReportPayload(config!, { tool: 'codebuddy' }) as {
+      user_level: { skills: Array<{ slug: string; display_name?: string; source: string }> };
+    };
+
+    const skills = payload.user_level.skills;
+    expect(skills).toHaveLength(1);
+    expect(skills[0].slug).toBe('server-slug');
+    expect(skills[0].display_name).toBe('display-name');
+    expect(skills[0].source).toBe('enterprise');
+  });
+
   it('scans user-level resources from COPILOT_HOME for copilot, not from HOME/.github', async () => {
     await setupConfig();
     const manifestDir = path.join(tmpDir, '.teamai', 'local-agent');
